@@ -96,6 +96,7 @@ def initialize():
         comment_columns={r['name'] for r in db.execute('PRAGMA table_info(comments)')}
         if 'place_id' not in comment_columns: db.execute('ALTER TABLE comments ADD COLUMN place_id TEXT REFERENCES places(id) ON DELETE CASCADE')
         db.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL')
+        db.execute('UPDATE users SET email_verified=1 WHERE email_verified=0')
         db.execute('DELETE FROM sessions WHERE expires_at<?',(int(time.time()),))
         db.execute('DELETE FROM auth_tokens WHERE expires_at<?',(int(time.time()),))
         db.execute('''UPDATE trips SET days=MAX(days,
@@ -230,25 +231,16 @@ class API(BaseHTTPRequestHandler):
                     if len(password)<12 or len(password)>128:return self.send_json(400,{'error':'Use a password between 12 and 128 characters.'})
                     if db.execute('SELECT 1 FROM users WHERE email=?',(email,)).fetchone():return self.send_json(409,{'error':'An account with that email already exists.'})
                     uid='user-'+secrets.token_urlsafe(12)
-                    local_signup=APP_ENV!='production'
-                    db.execute('INSERT INTO users(id,name,email,password_hash,email_verified,created_at) VALUES(?,?,?,?,?,?)',(uid,name,email,password_hash(password),int(local_signup),now))
-                    if local_signup:
-                        headers=self.set_session(db,uid)
-                        return self.send_json(201,{'user':user_json(db.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone())},headers)
-                    link=create_auth_link(db,uid,'verify_email',self.headers.get('Origin'),body.get('invite'))
-                    try: sent=send_email(email,'Confirm your Sidequest email',f'Welcome to Sidequest. Confirm your email within one hour:\n\n{link}\n')
-                    except Exception:return self.send_json(503,{'error':'Account created, but the confirmation email could not be sent. Check the mail settings and request another link.'})
-                    payload={'message':'Check your email for a confirmation link.'}
-                    if not sent:payload['verification_url']=link
-                    return self.send_json(201,payload)
+                    db.execute('INSERT INTO users(id,name,email,password_hash,email_verified,created_at) VALUES(?,?,?,?,?,?)',(uid,name,email,password_hash(password),1,now))
+                    headers=self.set_session(db,uid)
+                    return self.send_json(201,{'user':user_json(db.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone())},headers)
                 if path=='/api/auth/login':
                     email=str(body.get('email','')).strip().lower(); password=str(body.get('password',''))
                     account=db.execute('SELECT * FROM users WHERE email=?',(email,)).fetchone()
                     if not account or not account['password_hash'] or not verify_password(password,account['password_hash']):return self.send_json(401,{'error':'Email or password is incorrect.'})
-                    if not account['email_verified'] and APP_ENV!='production':
+                    if not account['email_verified']:
                         db.execute('UPDATE users SET email_verified=1 WHERE id=?',(account['id'],))
                         account=db.execute('SELECT * FROM users WHERE id=?',(account['id'],)).fetchone()
-                    if not account['email_verified']:return self.send_json(403,{'error':'Confirm your email from the link we sent before signing in.'})
                     db.execute('DELETE FROM sessions WHERE expires_at<?',(now,)); headers=self.set_session(db,account['id'])
                     return self.send_json(200,{'user':user_json(account)},headers)
                 if path=='/api/auth/forgot-password':
@@ -364,11 +356,11 @@ class API(BaseHTTPRequestHandler):
 
 if __name__=='__main__':
     if APP_ENV=='production':
-        required=('PUBLIC_URL','SIDEQUEST_ALLOWED_ORIGINS','SMTP_HOST','SMTP_USER','SMTP_PASSWORD','SMTP_FROM')
+        required=('PUBLIC_URL','SIDEQUEST_ALLOWED_ORIGINS')
         missing=[key for key in required if not os.environ.get(key)]
         if missing:raise SystemExit('Production setup is missing required environment values: '+', '.join(missing))
         if not os.environ['PUBLIC_URL'].startswith('https://'):raise SystemExit('PUBLIC_URL must use HTTPS in production.')
-        if int(os.environ.get('SMTP_PORT','587'))!=465 and os.environ.get('SMTP_STARTTLS','1')!='1':raise SystemExit('Production email must use TLS (SMTP port 465 or SMTP_STARTTLS=1).')
+        if os.environ.get('SMTP_HOST') and int(os.environ.get('SMTP_PORT','587'))!=465 and os.environ.get('SMTP_STARTTLS','1')!='1':raise SystemExit('Production email must use TLS (SMTP port 465 or SMTP_STARTTLS=1).')
     initialize()
     port=int(os.environ.get('PORT','8000'));host=os.environ.get('HOST','127.0.0.1')
     print(f'Sidequest server ready at http://{host}:{port} · database: {DB_PATH}')
