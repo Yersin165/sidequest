@@ -2,7 +2,7 @@
 
 Sidequest is a trip-planning website with a React interface, a Python JSON API, and a persistent SQLite database. It includes account registration, email confirmation, sign-in, password recovery, trip invitations, member-only trip access, voting, comments, and expense tracking.
 
-Trip organizers can edit trip details and itinerary stops, choose a cover photo, or permanently delete a trip and its associated data. New trips receive a random cover from the built-in photo gallery; photos are loaded from Unsplash.
+Trip organizers can edit trip details and itinerary stops, choose a cover photo, or permanently delete a trip and its associated data. New trips receive a random cover from the built-in photo gallery; photos are loaded from Unsplash. Organizers can also upload JPG, PNG, or WebP photos (up to 4 MB) for trips and stops. Travel-time suggestions use Photon geocoding and OSRM driving routes with OpenStreetMap data; organizers can override the suggested time, and saved routes link to map directions.
 
 ## Run locally in VS Code
 

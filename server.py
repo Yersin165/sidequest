@@ -3,15 +3,21 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
+from urllib.parse import parse_qs, urlencode
+import base64
 import hashlib
 import hmac
 import json
+import math
 import mimetypes
 import os
 import re
 import secrets
 import sqlite3
 import smtplib
+import threading
+import urllib.error
+import urllib.request
 from email.message import EmailMessage
 import time
 
@@ -23,6 +29,9 @@ COOKIE_SECURE = APP_ENV == 'production' or os.environ.get('COOKIE_SECURE') == '1
 SESSION_SECONDS = 60 * 60 * 24 * 30
 PASSWORD_ROUNDS = 310_000
 ATTEMPTS = {}
+MAX_IMAGE_BYTES = 4 * 1024 * 1024
+GEOCODER_LOCK = threading.Lock()
+GEOCODER_LAST_REQUEST = 0.0
 TRIP_COVER_IDS = (
     'alpine-lake',
     'ocean-coast',
@@ -84,9 +93,11 @@ def initialize():
     with connect() as db:
         db.executescript('''
         CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS trips (id TEXT PRIMARY KEY, name TEXT NOT NULL, destination TEXT NOT NULL, start_date TEXT NOT NULL, days INTEGER NOT NULL DEFAULT 1, invite_code TEXT UNIQUE NOT NULL, owner_id TEXT NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL, cover TEXT NOT NULL DEFAULT 'alpine-lake');
+        CREATE TABLE IF NOT EXISTS trips (id TEXT PRIMARY KEY, name TEXT NOT NULL, destination TEXT NOT NULL, start_date TEXT NOT NULL, days INTEGER NOT NULL DEFAULT 1, invite_code TEXT UNIQUE NOT NULL, owner_id TEXT NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL, cover TEXT NOT NULL DEFAULT 'alpine-lake', photo_id TEXT);
         CREATE TABLE IF NOT EXISTS members (trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, role TEXT NOT NULL DEFAULT 'member', PRIMARY KEY(trip_id,user_id));
-        CREATE TABLE IF NOT EXISTS places (id TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE, name TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT 'Food & drink', cost INTEGER NOT NULL DEFAULT 0, day INTEGER NOT NULL DEFAULT 1, time TEXT NOT NULL DEFAULT '09:00', added_by TEXT NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS uploaded_photos (id TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE, mime_type TEXT NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS places (id TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE, name TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT 'Food & drink', cost INTEGER NOT NULL DEFAULT 0, day INTEGER NOT NULL DEFAULT 1, time TEXT NOT NULL DEFAULT '09:00', added_by TEXT NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL, photo_id TEXT, latitude REAL, longitude REAL);
+        CREATE TABLE IF NOT EXISTS routes (id TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE, from_place_id TEXT NOT NULL REFERENCES places(id) ON DELETE CASCADE, to_place_id TEXT NOT NULL REFERENCES places(id) ON DELETE CASCADE, travel_minutes INTEGER NOT NULL, estimated_minutes INTEGER, distance_meters INTEGER, route_url TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(from_place_id,to_place_id));
         CREATE TABLE IF NOT EXISTS votes (place_id TEXT NOT NULL REFERENCES places(id) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, choice TEXT NOT NULL CHECK(choice IN ('yes','no')), created_at INTEGER NOT NULL, PRIMARY KEY(place_id,user_id));
         CREATE TABLE IF NOT EXISTS expenses (id TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE, name TEXT NOT NULL, place TEXT NOT NULL DEFAULT '', day INTEGER NOT NULL DEFAULT 1, category TEXT NOT NULL, person TEXT NOT NULL, amount INTEGER NOT NULL CHECK(amount > 0), created_at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS comments (id TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id), message TEXT NOT NULL, created_at INTEGER NOT NULL, place_id TEXT REFERENCES places(id) ON DELETE CASCADE);
@@ -106,8 +117,12 @@ def initialize():
             db.execute("ALTER TABLE trips ADD COLUMN cover TEXT NOT NULL DEFAULT 'alpine-lake'")
             for row in db.execute('SELECT id FROM trips').fetchall():
                 db.execute('UPDATE trips SET cover=? WHERE id=?',(secrets.choice(TRIP_COVER_IDS),row['id']))
+        if 'photo_id' not in trip_columns: db.execute('ALTER TABLE trips ADD COLUMN photo_id TEXT')
         place_columns={r['name'] for r in db.execute('PRAGMA table_info(places)')}
         if 'time' not in place_columns: db.execute("ALTER TABLE places ADD COLUMN time TEXT NOT NULL DEFAULT '09:00'")
+        if 'photo_id' not in place_columns: db.execute('ALTER TABLE places ADD COLUMN photo_id TEXT')
+        if 'latitude' not in place_columns: db.execute('ALTER TABLE places ADD COLUMN latitude REAL')
+        if 'longitude' not in place_columns: db.execute('ALTER TABLE places ADD COLUMN longitude REAL')
         comment_columns={r['name'] for r in db.execute('PRAGMA table_info(comments)')}
         if 'place_id' not in comment_columns: db.execute('ALTER TABLE comments ADD COLUMN place_id TEXT REFERENCES places(id) ON DELETE CASCADE')
         db.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL')
@@ -130,7 +145,60 @@ def trip_json(db, trip, current_user_id):
       WHERE p.trip_id=? GROUP BY p.id ORDER BY p.day,p.time,p.created_at''',(current_user_id,trip['id'])).fetchall()
     expenses=db.execute('SELECT * FROM expenses WHERE trip_id=? ORDER BY created_at',(trip['id'],)).fetchall()
     comments=db.execute('SELECT c.id,c.message,c.created_at,c.place_id,c.user_id AS author_id,u.name AS person FROM comments c JOIN users u ON u.id=c.user_id WHERE c.trip_id=? ORDER BY c.created_at',(trip['id'],)).fetchall()
-    return {**dict(trip),'people':[dict(p) for p in people],'places':[dict(p) for p in places],'expenses':[dict(e) for e in expenses],'comments':[dict(c) for c in comments]}
+    routes=db.execute('SELECT * FROM routes WHERE trip_id=? ORDER BY created_at',(trip['id'],)).fetchall()
+    trip_data=dict(trip);trip_data.pop('photo_id',None)
+    trip_data['photo_url']=f"/api/trips/{trip['id']}/photo" if trip['photo_id'] else None
+    place_data=[]
+    for place in places:
+        item=dict(place);item.pop('photo_id',None);item.pop('latitude',None);item.pop('longitude',None)
+        item['photo_url']=f"/api/places/{place['id']}/photo" if place['photo_id'] else None
+        place_data.append(item)
+    return {**trip_data,'people':[dict(p) for p in people],'places':place_data,'expenses':[dict(e) for e in expenses],'comments':[dict(c) for c in comments],'routes':[dict(route) for route in routes]}
+
+def decode_image_data_url(value):
+    if not isinstance(value,str) or len(value)>MAX_IMAGE_BYTES*4//3+256:
+        raise ValueError('Choose an image smaller than 4 MB.')
+    match=re.fullmatch(r'data:(image/jpeg|image/png|image/webp);base64,([A-Za-z0-9+/]*={0,2})',value)
+    if not match:raise ValueError('Use a JPG, PNG, or WebP image.')
+    try:data=base64.b64decode(match.group(2),validate=True)
+    except ValueError:raise ValueError('The selected image could not be read.')
+    if not data or len(data)>MAX_IMAGE_BYTES:raise ValueError('Choose an image smaller than 4 MB.')
+    mime=match.group(1)
+    valid_signature={
+        'image/jpeg':data.startswith(b'\xff\xd8\xff'),
+        'image/png':data.startswith(b'\x89PNG\r\n\x1a\n'),
+        'image/webp':len(data)>=12 and data[:4]==b'RIFF' and data[8:12]==b'WEBP',
+    }
+    if not valid_signature[mime]:raise ValueError('The image file does not match its format.')
+    return mime,data
+
+def store_uploaded_photo(db,trip_id,data_url):
+    mime,data=decode_image_data_url(data_url)
+    photo_id='photo-'+secrets.token_urlsafe(16)
+    db.execute('INSERT INTO uploaded_photos(id,trip_id,mime_type,data,created_at) VALUES(?,?,?,?,?)',(photo_id,trip_id,mime,data,int(time.time())))
+    return photo_id
+
+def route_request(url):
+    request=urllib.request.Request(url,headers={'User-Agent':'Sidequest/1.0 (+https://github.com/Yersin165/sidequest)','Accept':'application/json'})
+    with urllib.request.urlopen(request,timeout=12) as response:
+        return json.loads(response.read(2_000_000))
+
+def geocode_place(db,place,destination):
+    global GEOCODER_LAST_REQUEST
+    if place['latitude'] is not None and place['longitude'] is not None:
+        return float(place['latitude']),float(place['longitude'])
+    query=quote(f"{place['name']} {destination}")
+    url=f'https://photon.komoot.io/api/?limit=1&q={query}'
+    with GEOCODER_LOCK:
+        wait=1.1-(time.monotonic()-GEOCODER_LAST_REQUEST)
+        if wait>0:time.sleep(wait)
+        GEOCODER_LAST_REQUEST=time.monotonic()
+        results=route_request(url)
+    features=results.get('features',[])
+    if not features:raise LookupError(f"Could not find {place['name']} on the map. Add a more specific place name.")
+    longitude=float(features[0]['geometry']['coordinates'][0]);latitude=float(features[0]['geometry']['coordinates'][1])
+    db.execute('UPDATE places SET latitude=?,longitude=? WHERE id=?',(latitude,longitude,place['id']))
+    return latitude,longitude
 
 class API(BaseHTTPRequestHandler):
     server_version='SidequestAPI'
@@ -145,6 +213,9 @@ class API(BaseHTTPRequestHandler):
         self.send_response(status); self.send_header('Content-Type','application/json; charset=utf-8'); self.send_header('Content-Length',str(len(body))); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('X-Frame-Options','DENY'); self.send_header('Referrer-Policy','same-origin'); self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'")
         for key,val in (headers or {}).items(): self.send_header(key,val)
         self.end_headers(); self.wfile.write(body)
+    def send_photo(self,photo):
+        body=photo['data']
+        self.send_response(200);self.send_header('Content-Type',photo['mime_type']);self.send_header('Content-Length',str(len(body)));self.send_header('X-Content-Type-Options','nosniff');self.send_header('Cache-Control','private, max-age=3600');self.end_headers();self.wfile.write(body)
     def serve_site(self,path):
         dist=ROOT/'dist'
         requested=unquote(path).lstrip('/')
@@ -155,10 +226,10 @@ class API(BaseHTTPRequestHandler):
         if not target.is_file(): return self.send_json(503,{'error':'Website files are not built yet. Run npm run build first.'})
         body=target.read_bytes(); content_type=mimetypes.guess_type(target.name)[0] or 'application/octet-stream'
         self.send_response(200);self.send_header('Content-Type',content_type);self.send_header('Content-Length',str(len(body)));self.send_header('X-Content-Type-Options','nosniff');self.send_header('X-Frame-Options','DENY');self.send_header('Referrer-Policy','same-origin');self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'");self.send_header('Cache-Control','no-cache' if target.name=='index.html' else 'public, max-age=31536000, immutable');self.end_headers();self.wfile.write(body)
-    def read_json(self):
+    def read_json(self,max_bytes=100_000):
         try: length=int(self.headers.get('Content-Length','0'))
         except ValueError: raise ValueError('Invalid request length.')
-        if length>100_000: raise ValueError('Request is too large.')
+        if length>max_bytes: raise ValueError('Request is too large.')
         try: value=json.loads(self.rfile.read(length) or b'{}')
         except json.JSONDecodeError: raise ValueError('Request body must be valid JSON.')
         if not isinstance(value,dict): raise ValueError('Request body must be an object.')
@@ -210,7 +281,6 @@ class API(BaseHTTPRequestHandler):
             with connect() as db:
                 if path=='/api/health': return self.send_json(200,{'ok':True,'database':'sqlite'})
                 if path=='/api/auth/verify':
-                    from urllib.parse import parse_qs
                     token=parse_qs(parsed.query).get('token',[''])[0]
                     digest=hashlib.sha256(token.encode()).hexdigest()
                     record=db.execute("SELECT u.id,u.email_verified FROM auth_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.purpose='verify_email' AND t.expires_at>?",(digest,int(time.time()))).fetchone()
@@ -221,6 +291,46 @@ class API(BaseHTTPRequestHandler):
                 if path=='/api/me':
                     user=self.require_user(db)
                     return self.send_json(200,{'user':user_json(user)}) if user else None
+                parts=path.split('/')
+                if len(parts)==5 and parts[1:3]==['api','trips'] and parts[4]=='photo':
+                    trip_id=parts[3];user=self.require_user(db)
+                    if not user:return
+                    if not self.trip_member(db,trip_id,user['id']):return self.send_json(404,{'error':'Trip not found.'})
+                    photo=db.execute('SELECT p.mime_type,p.data FROM trips t JOIN uploaded_photos p ON p.id=t.photo_id WHERE t.id=?',(trip_id,)).fetchone()
+                    if not photo:return self.send_json(404,{'error':'Trip photo not found.'})
+                    return self.send_photo(photo)
+                if len(parts)==5 and parts[1:3]==['api','places'] and parts[4]=='photo':
+                    place_id=parts[3];user=self.require_user(db)
+                    if not user:return
+                    place=db.execute('SELECT trip_id FROM places WHERE id=?',(place_id,)).fetchone()
+                    if not place or not self.trip_member(db,place['trip_id'],user['id']):return self.send_json(404,{'error':'Place not found.'})
+                    photo=db.execute('SELECT mime_type,data FROM places p JOIN uploaded_photos u ON u.id=p.photo_id WHERE p.id=?',(place_id,)).fetchone()
+                    if not photo:return self.send_json(404,{'error':'Place photo not found.'})
+                    return self.send_photo(photo)
+                if len(parts)==5 and parts[1:3]==['api','trips'] and parts[4]=='route-estimate':
+                    user=self.require_user(db)
+                    if not user:return
+                    trip_id=parts[3]
+                    if not self.trip_member(db,trip_id,user['id']):return self.send_json(404,{'error':'Trip not found.'})
+                    if not self.trip_organizer(db,trip_id,user['id']):return self.send_json(403,{'error':'Only the trip organizer can create a route.'})
+                    query=parse_qs(parsed.query);from_id=query.get('from',[''])[0];to_id=query.get('to',[''])[0]
+                    route_places=db.execute('SELECT * FROM places WHERE trip_id=? AND id IN (?,?)',(trip_id,from_id,to_id)).fetchall()
+                    if len(route_places)!=2 or from_id==to_id:return self.send_json(400,{'error':'Choose two different stops in this trip.'})
+                    by_id={place['id']:place for place in route_places};origin=by_id.get(from_id);destination=by_id.get(to_id)
+                    if not origin or not destination or origin['day']!=destination['day']:return self.send_json(400,{'error':'A route must connect stops on the same day.'})
+                    trip=db.execute('SELECT destination FROM trips WHERE id=?',(trip_id,)).fetchone()
+                    try:
+                        origin_coords=geocode_place(db,origin,trip['destination'])
+                        destination_coords=geocode_place(db,destination,trip['destination'])
+                        coordinates=f'{origin_coords[1]},{origin_coords[0]};{destination_coords[1]},{destination_coords[0]}'
+                        result=route_request(f'https://router.project-osrm.org/route/v1/driving/{coordinates}?overview=false')
+                    except LookupError as error:return self.send_json(422,{'error':str(error)})
+                    except (urllib.error.URLError,urllib.error.HTTPError,TimeoutError,KeyError,TypeError,ValueError,json.JSONDecodeError) as error:
+                        print(f'[routing] estimate failed: {type(error).__name__}')
+                        return self.send_json(502,{'error':'The map service could not estimate this route. You can still enter the travel time manually.'})
+                    if result.get('code')!='Ok' or not result.get('routes'):return self.send_json(422,{'error':'The map service could not find a drivable route between these stops.'})
+                    route=result['routes'][0]
+                    return self.send_json(200,{'estimate':{'minutes':max(1,math.ceil(route['duration']/60)),'distance_meters':round(route['distance'])}})
                 user=self.require_user(db)
                 if not user:return
                 if path=='/api/trips':
@@ -237,7 +347,7 @@ class API(BaseHTTPRequestHandler):
         path=urlparse(self.path).path.rstrip('/') or '/'
         if not self.origin_ok():return self.send_json(403,{'error':'Request origin is not allowed.'})
         if path in ('/api/auth/login','/api/auth/register','/api/auth/forgot-password','/api/auth/resend-verification') and not self.rate_ok(path,limit=5):return self.send_json(429,{'error':'Too many attempts. Please wait a few minutes and try again.'})
-        try:body=self.read_json()
+        try:body=self.read_json(max_bytes=6_000_000 if path.endswith(('/places','/photo')) else 100_000)
         except ValueError as error:return self.send_json(400,{'error':str(error)})
         try:
             with connect() as db:
@@ -309,6 +419,17 @@ class API(BaseHTTPRequestHandler):
                     db.execute("INSERT OR IGNORE INTO members VALUES(?,?, 'member')",(trip['id'],user['id']))
                     return self.send_json(200,{'trip':trip_json(db,trip,user['id'])})
                 parts=path.split('/')
+                if len(parts)==5 and parts[1:3]==['api','trips'] and parts[4]=='photo':
+                    trip_id=parts[3]
+                    member=self.trip_member(db,trip_id,user['id'])
+                    if not member:return self.send_json(404,{'error':'Trip not found.'})
+                    if not self.trip_organizer(db,trip_id,user['id']):return self.send_json(403,{'error':'Only the trip organizer can change this photo.'})
+                    try:photo_id=store_uploaded_photo(db,trip_id,body.get('dataUrl'))
+                    except ValueError as error:return self.send_json(400,{'error':str(error)})
+                    trip=db.execute('SELECT * FROM trips WHERE id=?',(trip_id,)).fetchone()
+                    if trip['photo_id']:db.execute('DELETE FROM uploaded_photos WHERE id=?',(trip['photo_id'],))
+                    db.execute('UPDATE trips SET photo_id=? WHERE id=?',(photo_id,trip_id))
+                    return self.send_json(200,{'trip':trip_json(db,db.execute('SELECT * FROM trips WHERE id=?',(trip_id,)).fetchone(),user['id'])})
                 if len(parts)>=5 and parts[1:3]==['api','trips']:
                     trip_id=parts[3]
                     if not self.trip_member(db,trip_id,user['id']):return self.send_json(404,{'error':'Trip not found.'})
@@ -319,7 +440,9 @@ class API(BaseHTTPRequestHandler):
                     elif parts[4]=='places':
                         name=str(body.get('name','')).strip(); note=str(body.get('note','')).strip();category=str(body.get('category','Food & drink')).strip();cost=int(body.get('cost') or 0);day=int(body.get('day') or 1);at=str(body.get('time','09:00'))
                         if not name or len(name)>120 or len(note)>500 or cost<0 or cost>100_000_000 or not 1<=day<=trip_record['days'] or not re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d',at):return self.send_json(400,{'error':'Check the place name, time, trip day, and cost.'})
-                        pid='place-'+secrets.token_urlsafe(9);db.execute('INSERT INTO places(id,trip_id,name,note,category,cost,day,time,added_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',(pid,trip_id,name,note,category[:40],cost,day,at,user['id'],now))
+                        try:photo_id=store_uploaded_photo(db,trip_id,body['photoDataUrl']) if body.get('photoDataUrl') else None
+                        except ValueError as error:return self.send_json(400,{'error':str(error)})
+                        pid='place-'+secrets.token_urlsafe(9);db.execute('INSERT INTO places(id,trip_id,name,note,category,cost,day,time,added_by,created_at,photo_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(pid,trip_id,name,note,category[:40],cost,day,at,user['id'],now,photo_id))
                     elif parts[4]=='expenses':
                         name=str(body.get('name','')).strip();amount=int(body.get('amount') or 0);day=int(body.get('day') or 1);person=str(body.get('person','')).strip()
                         member=db.execute('SELECT 1 FROM members m JOIN users u ON u.id=m.user_id WHERE m.trip_id=? AND u.name=?',(trip_id,person)).fetchone()
@@ -344,8 +467,9 @@ class API(BaseHTTPRequestHandler):
         is_vote=len(parts)==4 and parts[:2]==['api','places'] and parts[3]=='vote'
         is_trip=len(parts)==3 and parts[:2]==['api','trips']
         is_place=len(parts)==3 and parts[:2]==['api','places']
-        if not (is_vote or is_trip or is_place):return self.send_json(404,{'error':'Route not found.'})
-        try:body=self.read_json()
+        is_route=len(parts)==4 and parts[:2]==['api','trips'] and parts[3]=='routes'
+        if not (is_vote or is_trip or is_place or is_route):return self.send_json(404,{'error':'Route not found.'})
+        try:body=self.read_json(max_bytes=6_000_000 if is_place else 100_000)
         except ValueError as error:return self.send_json(400,{'error':str(error)})
         try:
             with connect() as db:
@@ -368,7 +492,11 @@ class API(BaseHTTPRequestHandler):
                         db.execute('SELECT COALESCE(MAX(day),1) FROM expenses WHERE trip_id=?',(trip_id,)).fetchone()[0],
                     )
                     if days<latest_day:return self.send_json(400,{'error':f'This trip has items scheduled through Day {latest_day}. Move or remove them before shortening the trip.'})
-                    db.execute('UPDATE trips SET name=?,destination=?,start_date=?,days=?,cover=? WHERE id=?',(name,destination,start,days,cover,trip_id))
+                    clear_photo=body.get('clearPhoto') is True
+                    old_photo_id=trip['photo_id'] if clear_photo else None
+                    db.execute('UPDATE trips SET name=?,destination=?,start_date=?,days=?,cover=?,photo_id=CASE WHEN ? THEN NULL ELSE photo_id END WHERE id=?',(name,destination,start,days,cover,int(clear_photo),trip_id))
+                    if old_photo_id:db.execute('DELETE FROM uploaded_photos WHERE id=?',(old_photo_id,))
+                    if destination!=trip['destination']:db.execute('UPDATE places SET latitude=NULL,longitude=NULL WHERE trip_id=?',(trip_id,))
                     return self.send_json(200,{'trip':trip_json(db,db.execute('SELECT * FROM trips WHERE id=?',(trip_id,)).fetchone(),user['id'])})
                 if is_place:
                     place=db.execute('SELECT * FROM places WHERE id=?',(parts[2],)).fetchone()
@@ -381,8 +509,38 @@ class API(BaseHTTPRequestHandler):
                     at=str(body.get('time',''))
                     if not name or len(name)>120 or len(note)>500 or not category or len(category)>40 or cost<0 or cost>100_000_000 or not 1<=day<=trip['days'] or not re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d',at):
                         return self.send_json(400,{'error':'Check the place name, time, trip day, and cost.'})
-                    db.execute('UPDATE places SET name=?,note=?,category=?,cost=?,day=?,time=? WHERE id=?',(name,note,category,cost,day,at,place['id']))
+                    try:photo_id=store_uploaded_photo(db,place['trip_id'],body['photoDataUrl']) if body.get('photoDataUrl') else place['photo_id']
+                    except ValueError as error:return self.send_json(400,{'error':str(error)})
+                    db.execute('UPDATE places SET name=?,note=?,category=?,cost=?,day=?,time=?,photo_id=?,latitude=CASE WHEN name<>? THEN NULL ELSE latitude END,longitude=CASE WHEN name<>? THEN NULL ELSE longitude END WHERE id=?',(name,note,category,cost,day,at,photo_id,name,name,place['id']))
+                    if place['photo_id'] and photo_id!=place['photo_id']:db.execute('DELETE FROM uploaded_photos WHERE id=?',(place['photo_id'],))
                     return self.send_json(200,{'trip':trip_json(db,db.execute('SELECT * FROM trips WHERE id=?',(place['trip_id'],)).fetchone(),user['id'])})
+                if is_route:
+                    trip_id=parts[2]
+                    member=self.trip_member(db,trip_id,user['id'])
+                    if not member:return self.send_json(404,{'error':'Trip not found.'})
+                    if not self.trip_organizer(db,trip_id,user['id']):return self.send_json(403,{'error':'Only the trip organizer can create a route.'})
+                    from_id=str(body.get('fromPlaceId',''));to_id=str(body.get('toPlaceId',''))
+                    origin=db.execute('SELECT * FROM places WHERE id=? AND trip_id=?',(from_id,trip_id)).fetchone()
+                    destination=db.execute('SELECT * FROM places WHERE id=? AND trip_id=?',(to_id,trip_id)).fetchone()
+                    if not origin or not destination or from_id==to_id or origin['day']!=destination['day']:return self.send_json(400,{'error':'Choose two different stops on the same trip day.'})
+                    try:
+                        travel_minutes=int(body.get('travelMinutes'))
+                        estimated_minutes=int(body['estimatedMinutes']) if body.get('estimatedMinutes') is not None else None
+                        distance_meters=int(body['distanceMeters']) if body.get('distanceMeters') is not None else None
+                    except (ValueError,TypeError,OverflowError):return self.send_json(400,{'error':'Enter a valid travel time.'})
+                    if not 1<=travel_minutes<=1440 or (estimated_minutes is not None and not 1<=estimated_minutes<=1440) or (distance_meters is not None and not 0<=distance_meters<=100_000_000):
+                        return self.send_json(400,{'error':'Travel time must be between 1 minute and 24 hours.'})
+                    if origin['latitude'] is not None and destination['latitude'] is not None:
+                        points=f"{origin['latitude']},{origin['longitude']};{destination['latitude']},{destination['longitude']}"
+                        route_url='https://www.openstreetmap.org/directions?'+urlencode({'engine':'fossgis_osrm_car','route':points})
+                    else:
+                        trip_destination=db.execute('SELECT destination FROM trips WHERE id=?',(trip_id,)).fetchone()['destination']
+                        route_url='https://www.google.com/maps/dir/?'+urlencode({'api':1,'origin':f"{origin['name']}, {trip_destination}",'destination':f"{destination['name']}, {trip_destination}",'travelmode':'driving'})
+                    db.execute('''INSERT INTO routes(id,trip_id,from_place_id,to_place_id,travel_minutes,estimated_minutes,distance_meters,route_url,created_at)
+                      VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(from_place_id,to_place_id) DO UPDATE SET
+                      travel_minutes=excluded.travel_minutes,estimated_minutes=excluded.estimated_minutes,distance_meters=excluded.distance_meters,route_url=excluded.route_url,created_at=excluded.created_at''',
+                      ('route-'+secrets.token_urlsafe(10),trip_id,from_id,to_id,travel_minutes,estimated_minutes,distance_meters,route_url,int(time.time())))
+                    return self.send_json(200,{'trip':trip_json(db,db.execute('SELECT * FROM trips WHERE id=?',(trip_id,)).fetchone(),user['id'])})
                 if body.get('choice') not in ('yes','no'):return self.send_json(400,{'error':'Vote must be yes or no.'})
                 place=db.execute('SELECT trip_id FROM places WHERE id=?',(parts[2],)).fetchone()
                 if not place or not self.trip_member(db,place['trip_id'],user['id']):return self.send_json(404,{'error':'Place not found.'})
@@ -394,14 +552,32 @@ class API(BaseHTTPRequestHandler):
     def do_DELETE(self):
         if not self.origin_ok():return self.send_json(403,{'error':'Request origin is not allowed.'})
         parts=urlparse(self.path).path.strip('/').split('/')
+        is_trip_photo=len(parts)==4 and parts[:2]==['api','trips'] and parts[3]=='photo'
+        is_place_photo=len(parts)==4 and parts[:2]==['api','places'] and parts[3]=='photo'
         is_trip=len(parts)==3 and parts[:2]==['api','trips']
         is_place=len(parts)==3 and parts[:2]==['api','places']
         is_comment=len(parts)==3 and parts[:2]==['api','comments']
-        if not (is_trip or is_place or is_comment):return self.send_json(404,{'error':'Route not found.'})
+        if not (is_trip_photo or is_place_photo or is_trip or is_place or is_comment):return self.send_json(404,{'error':'Route not found.'})
         try:
             with connect() as db:
                 user=self.require_user(db)
                 if not user:return
+                if is_trip_photo:
+                    trip_id=parts[2];member=self.trip_member(db,trip_id,user['id'])
+                    if not member:return self.send_json(404,{'error':'Trip not found.'})
+                    if not self.trip_organizer(db,trip_id,user['id']):return self.send_json(403,{'error':'Only the trip organizer can remove this photo.'})
+                    trip=db.execute('SELECT photo_id FROM trips WHERE id=?',(trip_id,)).fetchone()
+                    if trip['photo_id']:db.execute('DELETE FROM uploaded_photos WHERE id=?',(trip['photo_id'],))
+                    db.execute('UPDATE trips SET photo_id=NULL WHERE id=?',(trip_id,))
+                    return self.send_json(200,{'trip':trip_json(db,db.execute('SELECT * FROM trips WHERE id=?',(trip_id,)).fetchone(),user['id'])})
+                if is_place_photo:
+                    place_id=parts[2];place=db.execute('SELECT trip_id,photo_id FROM places WHERE id=?',(place_id,)).fetchone()
+                    if not place or not self.trip_member(db,place['trip_id'],user['id']):return self.send_json(404,{'error':'Place not found.'})
+                    if not self.trip_organizer(db,place['trip_id'],user['id']):return self.send_json(403,{'error':'Only the trip organizer can remove this photo.'})
+                    if place['photo_id']:db.execute('DELETE FROM uploaded_photos WHERE id=?',(place['photo_id'],))
+                    db.execute('UPDATE places SET photo_id=NULL WHERE id=?',(place_id,))
+                    trip=db.execute('SELECT * FROM trips WHERE id=?',(place['trip_id'],)).fetchone()
+                    return self.send_json(200,{'trip':trip_json(db,trip,user['id'])})
                 if is_trip:
                     trip_id=parts[2]
                     member=self.trip_member(db,trip_id,user['id'])
@@ -410,9 +586,10 @@ class API(BaseHTTPRequestHandler):
                     db.execute('DELETE FROM trips WHERE id=?',(trip_id,))
                     return self.send_json(200,{'deletedTripId':trip_id})
                 if is_place:
-                    place=db.execute('SELECT id,trip_id FROM places WHERE id=?',(parts[2],)).fetchone()
+                    place=db.execute('SELECT id,trip_id,photo_id FROM places WHERE id=?',(parts[2],)).fetchone()
                     if not place or not self.trip_member(db,place['trip_id'],user['id']):return self.send_json(404,{'error':'Place not found.'})
                     if not self.trip_organizer(db,place['trip_id'],user['id']):return self.send_json(403,{'error':'Only the trip organizer can delete itinerary stops.'})
+                    if place['photo_id']:db.execute('DELETE FROM uploaded_photos WHERE id=?',(place['photo_id'],))
                     db.execute('DELETE FROM places WHERE id=?',(place['id'],))
                     trip=db.execute('SELECT * FROM trips WHERE id=?',(place['trip_id'],)).fetchone()
                     return self.send_json(200,{'trip':trip_json(db,trip,user['id'])})
