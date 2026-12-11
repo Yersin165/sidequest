@@ -1,6 +1,6 @@
 # Sidequest
 
-Sidequest is a trip-planning website with a React interface, a Python JSON API, and a persistent SQLite database. It includes account registration, email confirmation, sign-in, password recovery, trip invitations, member-only trip access, voting, comments, and expense tracking.
+Sidequest is a trip-planning website with a React interface, a Python JSON API, and a persistent SQLite database. Visitors can start a guest session and try trip planning without registering. Guests can create and join trips, and upgrade to a registered account later without losing their trip data. Registered users can update their name, email, and password in account settings; changes require the current password. Email or password changes revoke other active sessions.
 
 Trip organizers can edit trip details and itinerary stops, choose a cover photo, or permanently delete a trip and its associated data. New trips receive a random cover from the built-in photo gallery; photos are loaded from Unsplash. Organizers can also upload JPG, PNG, or WebP photos (up to 4 MB) for trips and stops. Travel-time suggestions use Photon geocoding and OSRM driving routes with OpenStreetMap data; organizers can override the suggested time, and saved routes link to map directions.
 
@@ -41,7 +41,7 @@ SMTP_STARTTLS=1
 
 Create an SMTP user and verify the sender address/domain with your transactional email provider before entering its credentials. SMTP2GO supports STARTTLS on port 2525. Keep the password in Render's Environment settings; never commit it to this repository. The app already sets production mode, host, port, and database path in the Docker image. Render supplies the HTTP `PORT` value when starting the service.
 
-5. Deploy. When the service is live, open the assigned URL and create your own account. Production signup sends an email confirmation link, so verify the email configuration before inviting other people.
+5. Deploy. When the service is live, open the assigned URL and try the app as a guest, or create an account. Guests can register later to keep access to their trips. Production signup sends an email confirmation link, so verify the email configuration before inviting other people.
 
 For local Docker use, build with `docker build -t sidequest .` and run with a persistent local folder mounted at `/var/data` plus the production environment variables above. The app must be behind HTTPS in production so its secure session cookie works.
 

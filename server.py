@@ -92,7 +92,7 @@ def create_auth_link(db,user_id,purpose,request_origin=None,invite_code=None):
 def initialize():
     with connect() as db:
         db.executescript('''
-        CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL, is_guest INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS trips (id TEXT PRIMARY KEY, name TEXT NOT NULL, destination TEXT NOT NULL, start_date TEXT NOT NULL, days INTEGER NOT NULL DEFAULT 1, invite_code TEXT UNIQUE NOT NULL, owner_id TEXT NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL, cover TEXT NOT NULL DEFAULT 'alpine-lake', photo_id TEXT);
         CREATE TABLE IF NOT EXISTS members (trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, role TEXT NOT NULL DEFAULT 'member', PRIMARY KEY(trip_id,user_id));
         CREATE TABLE IF NOT EXISTS uploaded_photos (id TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE, mime_type TEXT NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL);
@@ -112,6 +112,7 @@ def initialize():
         if 'email' not in columns: db.execute('ALTER TABLE users ADD COLUMN email TEXT')
         if 'password_hash' not in columns: db.execute('ALTER TABLE users ADD COLUMN password_hash TEXT')
         if 'email_verified' not in columns: db.execute('ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0')
+        if 'is_guest' not in columns: db.execute('ALTER TABLE users ADD COLUMN is_guest INTEGER NOT NULL DEFAULT 0')
         trip_columns={r['name'] for r in db.execute('PRAGMA table_info(trips)')}
         if 'cover' not in trip_columns:
             db.execute("ALTER TABLE trips ADD COLUMN cover TEXT NOT NULL DEFAULT 'alpine-lake'")
@@ -133,7 +134,7 @@ def initialize():
           COALESCE((SELECT MAX(day) FROM places WHERE places.trip_id=trips.id),1),
           COALESCE((SELECT MAX(day) FROM expenses WHERE expenses.trip_id=trips.id),1))''')
 
-def user_json(row): return {'id':row['id'],'name':row['name'],'email':row['email']}
+def user_json(row): return {'id':row['id'],'name':row['name'],'email':row['email'],'is_guest':bool(row['is_guest'])}
 
 def trip_json(db, trip, current_user_id):
     people=db.execute('SELECT u.id,u.name,m.role FROM members m JOIN users u ON u.id=m.user_id WHERE m.trip_id=? ORDER BY u.name',(trip['id'],)).fetchall()
@@ -346,20 +347,55 @@ class API(BaseHTTPRequestHandler):
     def do_POST(self):
         path=urlparse(self.path).path.rstrip('/') or '/'
         if not self.origin_ok():return self.send_json(403,{'error':'Request origin is not allowed.'})
-        if path in ('/api/auth/login','/api/auth/register','/api/auth/forgot-password','/api/auth/resend-verification') and not self.rate_ok(path,limit=5):return self.send_json(429,{'error':'Too many attempts. Please wait a few minutes and try again.'})
+        if path in ('/api/auth/guest','/api/auth/login','/api/auth/register','/api/auth/account','/api/auth/forgot-password','/api/auth/resend-verification') and not self.rate_ok(path,limit=5):return self.send_json(429,{'error':'Too many attempts. Please wait a few minutes and try again.'})
         try:body=self.read_json(max_bytes=6_000_000 if path.endswith(('/places','/photo')) else 100_000)
         except ValueError as error:return self.send_json(400,{'error':str(error)})
         try:
             with connect() as db:
                 now=int(time.time())
+                if path=='/api/auth/account':
+                    user=self.require_user(db)
+                    if not user:return
+                    if user['is_guest'] or not user['password_hash']:return self.send_json(403,{'error':'Create an account before changing account settings.'})
+                    name=str(body.get('name','')).strip();email=str(body.get('email','')).strip().lower()
+                    current_password=str(body.get('currentPassword',''));new_password=str(body.get('newPassword',''))
+                    if len(name)<2 or len(name)>80:return self.send_json(400,{'error':'Name must be 2–80 characters.'})
+                    if len(email)>254 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email):return self.send_json(400,{'error':'Enter a valid email address.'})
+                    if new_password and (len(new_password)<12 or len(new_password)>128):return self.send_json(400,{'error':'Use a new password between 12 and 128 characters.'})
+                    if not verify_password(current_password,user['password_hash']):return self.send_json(403,{'error':'Your current password is incorrect.'})
+                    email_owner=db.execute('SELECT id FROM users WHERE email=? AND id<>?',(email,user['id'])).fetchone()
+                    if email_owner:return self.send_json(409,{'error':'An account with that email already exists.'})
+                    password_changed=bool(new_password)
+                    sensitive_change=email!=user['email'] or password_changed
+                    updated_hash=password_hash(new_password) if password_changed else user['password_hash']
+                    db.execute('UPDATE users SET name=?,email=?,password_hash=? WHERE id=?',(name,email,updated_hash,user['id']))
+                    if name!=user['name']:
+                        db.execute('UPDATE expenses SET person=? WHERE person=? AND trip_id IN (SELECT trip_id FROM members WHERE user_id=?)',(name,user['name'],user['id']))
+                    if sensitive_change:
+                        db.execute('DELETE FROM auth_tokens WHERE user_id=?',(user['id'],))
+                        db.execute('DELETE FROM sessions WHERE user_id=?',(user['id'],))
+                    headers=self.set_session(db,user['id']) if sensitive_change else None
+                    updated_user=db.execute('SELECT * FROM users WHERE id=?',(user['id'],)).fetchone()
+                    return self.send_json(200,{'user':user_json(updated_user)},headers)
+                if path=='/api/auth/guest':
+                    uid='guest-'+secrets.token_urlsafe(12)
+                    db.execute('INSERT INTO users(id,name,created_at,is_guest) VALUES(?,?,?,1)',(uid,'Guest',now))
+                    headers=self.set_session(db,uid)
+                    return self.send_json(201,{'user':user_json(db.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone())},headers)
                 if path=='/api/auth/register':
                     name=str(body.get('name','')).strip(); email=str(body.get('email','')).strip().lower(); password=str(body.get('password',''))
                     if len(name)<2 or len(name)>80:return self.send_json(400,{'error':'Name must be 2–80 characters.'})
                     if len(email)>254 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email):return self.send_json(400,{'error':'Enter a valid email address.'})
                     if len(password)<12 or len(password)>128:return self.send_json(400,{'error':'Use a password between 12 and 128 characters.'})
                     if db.execute('SELECT 1 FROM users WHERE email=?',(email,)).fetchone():return self.send_json(409,{'error':'An account with that email already exists.'})
-                    uid='user-'+secrets.token_urlsafe(12)
-                    db.execute('INSERT INTO users(id,name,email,password_hash,email_verified,created_at) VALUES(?,?,?,?,?,?)',(uid,name,email,password_hash(password),1,now))
+                    current_user=self.session_user(db)
+                    if current_user and current_user['is_guest']:
+                        uid=current_user['id']
+                        db.execute('UPDATE users SET name=?,email=?,password_hash=?,email_verified=1,is_guest=0 WHERE id=?',(name,email,password_hash(password),uid))
+                        db.execute('UPDATE expenses SET person=? WHERE person=? AND trip_id IN (SELECT trip_id FROM members WHERE user_id=?)',(name,current_user['name'],uid))
+                    else:
+                        uid='user-'+secrets.token_urlsafe(12)
+                        db.execute('INSERT INTO users(id,name,email,password_hash,email_verified,created_at,is_guest) VALUES(?,?,?,?,?,?,0)',(uid,name,email,password_hash(password),1,now))
                     headers=self.set_session(db,uid)
                     return self.send_json(201,{'user':user_json(db.execute('SELECT * FROM users WHERE id=?',(uid,)).fetchone())},headers)
                 if path=='/api/auth/login':
