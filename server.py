@@ -23,6 +23,16 @@ COOKIE_SECURE = APP_ENV == 'production' or os.environ.get('COOKIE_SECURE') == '1
 SESSION_SECONDS = 60 * 60 * 24 * 30
 PASSWORD_ROUNDS = 310_000
 ATTEMPTS = {}
+TRIP_COVER_IDS = (
+    'alpine-lake',
+    'ocean-coast',
+    'mountain-peaks',
+    'rolling-hills',
+    'night-mountains',
+    'lake-retreat',
+    'desert-trail',
+    'forest',
+)
 
 def connect():
     db = sqlite3.connect(DB_PATH, timeout=15)
@@ -74,7 +84,7 @@ def initialize():
     with connect() as db:
         db.executescript('''
         CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS trips (id TEXT PRIMARY KEY, name TEXT NOT NULL, destination TEXT NOT NULL, start_date TEXT NOT NULL, days INTEGER NOT NULL DEFAULT 1, invite_code TEXT UNIQUE NOT NULL, owner_id TEXT NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS trips (id TEXT PRIMARY KEY, name TEXT NOT NULL, destination TEXT NOT NULL, start_date TEXT NOT NULL, days INTEGER NOT NULL DEFAULT 1, invite_code TEXT UNIQUE NOT NULL, owner_id TEXT NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL, cover TEXT NOT NULL DEFAULT 'alpine-lake');
         CREATE TABLE IF NOT EXISTS members (trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, role TEXT NOT NULL DEFAULT 'member', PRIMARY KEY(trip_id,user_id));
         CREATE TABLE IF NOT EXISTS places (id TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE, name TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT 'Food & drink', cost INTEGER NOT NULL DEFAULT 0, day INTEGER NOT NULL DEFAULT 1, time TEXT NOT NULL DEFAULT '09:00', added_by TEXT NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS votes (place_id TEXT NOT NULL REFERENCES places(id) ON DELETE CASCADE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, choice TEXT NOT NULL CHECK(choice IN ('yes','no')), created_at INTEGER NOT NULL, PRIMARY KEY(place_id,user_id));
@@ -91,6 +101,11 @@ def initialize():
         if 'email' not in columns: db.execute('ALTER TABLE users ADD COLUMN email TEXT')
         if 'password_hash' not in columns: db.execute('ALTER TABLE users ADD COLUMN password_hash TEXT')
         if 'email_verified' not in columns: db.execute('ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0')
+        trip_columns={r['name'] for r in db.execute('PRAGMA table_info(trips)')}
+        if 'cover' not in trip_columns:
+            db.execute("ALTER TABLE trips ADD COLUMN cover TEXT NOT NULL DEFAULT 'alpine-lake'")
+            for row in db.execute('SELECT id FROM trips').fetchall():
+                db.execute('UPDATE trips SET cover=? WHERE id=?',(secrets.choice(TRIP_COVER_IDS),row['id']))
         place_columns={r['name'] for r in db.execute('PRAGMA table_info(places)')}
         if 'time' not in place_columns: db.execute("ALTER TABLE places ADD COLUMN time TEXT NOT NULL DEFAULT '09:00'")
         comment_columns={r['name'] for r in db.execute('PRAGMA table_info(comments)')}
@@ -185,6 +200,9 @@ class API(BaseHTTPRequestHandler):
         return {'Set-Cookie':f'sq_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}'}
     def trip_member(self,db,trip_id,user_id):
         return db.execute('SELECT role FROM members WHERE trip_id=? AND user_id=?',(trip_id,user_id)).fetchone()
+    def trip_organizer(self,db,trip_id,user_id):
+        member=self.trip_member(db,trip_id,user_id)
+        return bool(member and member['role']=='owner')
     def do_GET(self):
         parsed=urlparse(self.path);path=parsed.path.rstrip('/') or '/'
         if not path.startswith('/api/'): return self.serve_site(path)
@@ -282,8 +300,8 @@ class API(BaseHTTPRequestHandler):
                     if not name or len(name)>100 or not destination or len(destination)>100 or not re.fullmatch(r'\d{4}-\d{2}-\d{2}',start):return self.send_json(400,{'error':'Trip name, destination, and a valid start date are required.'})
                     days=int(body.get('days',1))
                     if not 1<=days<=9999:return self.send_json(400,{'error':'A trip must have between 1 and 9,999 days.'})
-                    trip_id='trip-'+secrets.token_urlsafe(12); code=secrets.token_urlsafe(8).replace('-','').replace('_','').upper()
-                    db.execute('INSERT INTO trips VALUES(?,?,?,?,?,?,?,?)',(trip_id,name,destination,start,days,code,user['id'],now));db.execute("INSERT INTO members VALUES(?,?, 'owner')",(trip_id,user['id']))
+                    trip_id='trip-'+secrets.token_urlsafe(12); code=secrets.token_urlsafe(8).replace('-','').replace('_','').upper();cover=secrets.choice(TRIP_COVER_IDS)
+                    db.execute('INSERT INTO trips(id,name,destination,start_date,days,invite_code,owner_id,created_at,cover) VALUES(?,?,?,?,?,?,?,?,?)',(trip_id,name,destination,start,days,code,user['id'],now,cover));db.execute("INSERT INTO members VALUES(?,?, 'owner')",(trip_id,user['id']))
                     return self.send_json(201,{'trip':trip_json(db,db.execute('SELECT * FROM trips WHERE id=?',(trip_id,)).fetchone(),user['id'])})
                 if path=='/api/join':
                     code=str(body.get('code','')).strip().upper(); trip=db.execute('SELECT * FROM trips WHERE invite_code=?',(code,)).fetchone()
@@ -323,36 +341,88 @@ class API(BaseHTTPRequestHandler):
     def do_PUT(self):
         if not self.origin_ok():return self.send_json(403,{'error':'Request origin is not allowed.'})
         parts=urlparse(self.path).path.strip('/').split('/')
-        if len(parts)!=4 or parts[:2]!=['api','places'] or parts[3]!='vote':return self.send_json(404,{'error':'Route not found.'})
+        is_vote=len(parts)==4 and parts[:2]==['api','places'] and parts[3]=='vote'
+        is_trip=len(parts)==3 and parts[:2]==['api','trips']
+        is_place=len(parts)==3 and parts[:2]==['api','places']
+        if not (is_vote or is_trip or is_place):return self.send_json(404,{'error':'Route not found.'})
         try:body=self.read_json()
         except ValueError as error:return self.send_json(400,{'error':str(error)})
-        if body.get('choice') not in ('yes','no'):return self.send_json(400,{'error':'Vote must be yes or no.'})
         try:
             with connect() as db:
                 user=self.require_user(db)
                 if not user:return
+                if is_trip:
+                    trip_id=parts[2]
+                    member=self.trip_member(db,trip_id,user['id'])
+                    if not member:return self.send_json(404,{'error':'Trip not found.'})
+                    if not self.trip_organizer(db,trip_id,user['id']):return self.send_json(403,{'error':'Only the trip organizer can edit this trip.'})
+                    trip=db.execute('SELECT * FROM trips WHERE id=?',(trip_id,)).fetchone()
+                    name=str(body.get('name','')).strip();destination=str(body.get('destination','')).strip();start=str(body.get('startDate','')).strip()
+                    try:days=int(body.get('days',trip['days']))
+                    except (ValueError,TypeError,OverflowError):return self.send_json(400,{'error':'Choose a valid trip length.'})
+                    cover=str(body.get('cover',trip['cover'])).strip()
+                    if not name or len(name)>100 or not destination or len(destination)>100 or not re.fullmatch(r'\d{4}-\d{2}-\d{2}',start) or not 1<=days<=9999 or cover not in TRIP_COVER_IDS:
+                        return self.send_json(400,{'error':'Check the trip name, destination, date, duration, and photo.'})
+                    latest_day=max(
+                        db.execute('SELECT COALESCE(MAX(day),1) FROM places WHERE trip_id=?',(trip_id,)).fetchone()[0],
+                        db.execute('SELECT COALESCE(MAX(day),1) FROM expenses WHERE trip_id=?',(trip_id,)).fetchone()[0],
+                    )
+                    if days<latest_day:return self.send_json(400,{'error':f'This trip has items scheduled through Day {latest_day}. Move or remove them before shortening the trip.'})
+                    db.execute('UPDATE trips SET name=?,destination=?,start_date=?,days=?,cover=? WHERE id=?',(name,destination,start,days,cover,trip_id))
+                    return self.send_json(200,{'trip':trip_json(db,db.execute('SELECT * FROM trips WHERE id=?',(trip_id,)).fetchone(),user['id'])})
+                if is_place:
+                    place=db.execute('SELECT * FROM places WHERE id=?',(parts[2],)).fetchone()
+                    if not place or not self.trip_member(db,place['trip_id'],user['id']):return self.send_json(404,{'error':'Place not found.'})
+                    if not self.trip_organizer(db,place['trip_id'],user['id']):return self.send_json(403,{'error':'Only the trip organizer can edit itinerary stops.'})
+                    trip=db.execute('SELECT * FROM trips WHERE id=?',(place['trip_id'],)).fetchone()
+                    name=str(body.get('name','')).strip();note=str(body.get('note','')).strip();category=str(body.get('category','')).strip()
+                    try:cost=int(body.get('cost') or 0);day=int(body.get('day') or 1)
+                    except (ValueError,TypeError,OverflowError):return self.send_json(400,{'error':'Check the place name, time, trip day, and cost.'})
+                    at=str(body.get('time',''))
+                    if not name or len(name)>120 or len(note)>500 or not category or len(category)>40 or cost<0 or cost>100_000_000 or not 1<=day<=trip['days'] or not re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d',at):
+                        return self.send_json(400,{'error':'Check the place name, time, trip day, and cost.'})
+                    db.execute('UPDATE places SET name=?,note=?,category=?,cost=?,day=?,time=? WHERE id=?',(name,note,category,cost,day,at,place['id']))
+                    return self.send_json(200,{'trip':trip_json(db,db.execute('SELECT * FROM trips WHERE id=?',(place['trip_id'],)).fetchone(),user['id'])})
+                if body.get('choice') not in ('yes','no'):return self.send_json(400,{'error':'Vote must be yes or no.'})
                 place=db.execute('SELECT trip_id FROM places WHERE id=?',(parts[2],)).fetchone()
                 if not place or not self.trip_member(db,place['trip_id'],user['id']):return self.send_json(404,{'error':'Place not found.'})
                 db.execute('INSERT INTO votes VALUES(?,?,?,?) ON CONFLICT(place_id,user_id) DO UPDATE SET choice=excluded.choice,created_at=excluded.created_at',(parts[2],user['id'],body['choice'],int(time.time())))
                 trip=db.execute('SELECT * FROM trips WHERE id=?',(place['trip_id'],)).fetchone()
                 return self.send_json(200,{'trip':trip_json(db,trip,user['id'])})
-        except Exception:return self.send_json(500,{'error':'The server could not save your vote.'})
+        except Exception:return self.send_json(500,{'error':'The server could not save this change.'})
 
     def do_DELETE(self):
         if not self.origin_ok():return self.send_json(403,{'error':'Request origin is not allowed.'})
         parts=urlparse(self.path).path.strip('/').split('/')
-        if len(parts)!=3 or parts[:2]!=['api','comments']:return self.send_json(404,{'error':'Route not found.'})
+        is_trip=len(parts)==3 and parts[:2]==['api','trips']
+        is_place=len(parts)==3 and parts[:2]==['api','places']
+        is_comment=len(parts)==3 and parts[:2]==['api','comments']
+        if not (is_trip or is_place or is_comment):return self.send_json(404,{'error':'Route not found.'})
         try:
             with connect() as db:
                 user=self.require_user(db)
                 if not user:return
+                if is_trip:
+                    trip_id=parts[2]
+                    member=self.trip_member(db,trip_id,user['id'])
+                    if not member:return self.send_json(404,{'error':'Trip not found.'})
+                    if not self.trip_organizer(db,trip_id,user['id']):return self.send_json(403,{'error':'Only the trip organizer can delete this trip.'})
+                    db.execute('DELETE FROM trips WHERE id=?',(trip_id,))
+                    return self.send_json(200,{'deletedTripId':trip_id})
+                if is_place:
+                    place=db.execute('SELECT id,trip_id FROM places WHERE id=?',(parts[2],)).fetchone()
+                    if not place or not self.trip_member(db,place['trip_id'],user['id']):return self.send_json(404,{'error':'Place not found.'})
+                    if not self.trip_organizer(db,place['trip_id'],user['id']):return self.send_json(403,{'error':'Only the trip organizer can delete itinerary stops.'})
+                    db.execute('DELETE FROM places WHERE id=?',(place['id'],))
+                    trip=db.execute('SELECT * FROM trips WHERE id=?',(place['trip_id'],)).fetchone()
+                    return self.send_json(200,{'trip':trip_json(db,trip,user['id'])})
                 comment=db.execute('SELECT id,trip_id,user_id FROM comments WHERE id=?',(parts[2],)).fetchone()
                 if not comment or not self.trip_member(db,comment['trip_id'],user['id']):return self.send_json(404,{'error':'Comment not found.'})
                 if comment['user_id']!=user['id']:return self.send_json(403,{'error':'You can only delete your own comments.'})
                 db.execute('DELETE FROM comments WHERE id=?',(comment['id'],))
                 trip=db.execute('SELECT * FROM trips WHERE id=?',(comment['trip_id'],)).fetchone()
                 return self.send_json(200,{'trip':trip_json(db,trip,user['id'])})
-        except Exception:return self.send_json(500,{'error':'The server could not delete this comment.'})
+        except Exception:return self.send_json(500,{'error':'The server could not delete this item.'})
 
 if __name__=='__main__':
     if APP_ENV=='production':
