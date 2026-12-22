@@ -49,7 +49,13 @@ function AuthPage({mode,setMode,onSubmit,onResend,onGuest,busy,error,info,action
 function App() {
   const [page, setPage] = useState(() => { const value=window.location.hash.slice(1); return value==='day2'?'plan':['home','trips','plan','vote','expenses'].includes(value)?value:'home'; });
   const [account, setAccount] = useState(null);
-  const [authMode, setAuthMode] = useState(()=>new URLSearchParams(window.location.search).has('reset')?'reset':'login');
+  const [authMode, setAuthMode] = useState(()=>{
+    const params=new URLSearchParams(window.location.search);
+    if(params.has('reset'))return 'reset';
+    if(window.location.pathname === '/register')return 'register';
+    if(window.location.pathname === '/forgot')return 'forgot';
+    return 'login';
+  });
   const [authToken, setAuthToken] = useState(()=>new URLSearchParams(window.location.search).get('reset')||'');
   const [authInfo, setAuthInfo] = useState('');
   const [authActionUrl, setAuthActionUrl] = useState('');
@@ -152,7 +158,14 @@ function App() {
     } catch(error) { setAccountError(error.message); }
     finally { setAccountBusy(false); }
   }
-  async function signOut(){try{await api('/auth/logout',{method:'POST',body:{}})}catch{}setAccount(null);setTrips([]);setActiveTrip(null);setActiveTripId(null);setPlaces([]);setExpenses([]);setPeople([]);setFlowModal('');setPage('home')}
+  async function signOut(){
+    try{await api('/auth/logout',{method:'POST',body:{}})}catch{}
+    setAccount(null);setTrips([]);setActiveTrip(null);setActiveTripId(null);setPlaces([]);setExpenses([]);setPeople([]);
+    setFlowModal('');setPage('home');setAuthMode('login');setAuthInfo('');setAuthActionUrl('');setLoadError('');
+    window.history.replaceState({},'',window.location.pathname === '/login' || window.location.pathname === '/register' || window.location.pathname === '/forgot'
+      ? '/'
+      : window.location.pathname+window.location.search);
+  }
   function acceptTrip(trip) {
     setActiveTrip(trip); setActiveTripId(trip.id); setTripName(trip.name);
     setPlaces(trip.places || []); setExpenses(trip.expenses || []);
