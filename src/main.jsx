@@ -26,14 +26,14 @@ function Avatar({ person, size = 'md' }) {
 function Button({ children, kind = 'secondary', onClick, icon: Icon }) {
   return <button className={`button ${kind}`} onClick={onClick}>{Icon && <Icon size={17}/>}<span>{children}</span></button>;
 }
-function AuthPage({mode,setMode,onSubmit,onResend,onGuest,busy,error,info,actionUrl,isGuest=false,initialName=''}) {
+function AuthPage({mode,setMode,onBack,onSubmit,onResend,onGuest,busy,error,info,actionUrl,isGuest=false,initialName=''}) {
   const title={login:'Welcome back',register:'Make plans together',forgot:'Reset your password',reset:'Choose a new password'}[mode];
   const description=isGuest&&mode==='register'?'Create an account to keep your trips and planning data.':{login:'Sign in to pick up where your group left off.',register:'Create an account to start planning with your people.',forgot:'We’ll send a secure reset link if that email is registered.',reset:'Choose a new password for your Sidequest account.'}[mode];
   return <main className="auth-shell"><section className="auth-card">
     <div className="auth-brand"><span className="brand-mark"><Compass size={20}/></span><b>sidequest</b></div><span className="eyebrow">GOOD TIMES. FAIR SPLITS.</span><h1>{title}</h1><p>{description}</p>
     {error&&<div className="auth-error" role="alert">{error}{((mode==='login'&&error.includes('Confirm your email'))||(mode==='register'&&error.includes('confirmation email'))) &&<button type="button" onClick={onResend}>Send another confirmation link</button>}</div>}
     {info&&<div className="auth-info" role="status">{info}{actionUrl&&<a href={actionUrl}>Continue securely</a>}</div>}
-    {mode==='login'&&<button type="button" className="button primary auth-submit" onClick={onGuest} disabled={busy}>Try the full app without registering <ArrowRight size={16}/></button>}
+    {mode==='login'&&!isGuest&&<button type="button" className="button primary auth-submit" onClick={onGuest} disabled={busy}>Try the full app without registering <ArrowRight size={16}/></button>}
     <form onSubmit={onSubmit}>
       {mode==='register'&&<label>Your name<input name="name" autoComplete="name" defaultValue={initialName==='Guest'?'':initialName} required minLength="2" maxLength="80" placeholder="How should we call you?"/></label>}
       {mode!=='reset'&&<label>Email address<input name="email" type="email" autoComplete="email" required placeholder="you@example.com"/></label>}
@@ -41,14 +41,16 @@ function AuthPage({mode,setMode,onSubmit,onResend,onGuest,busy,error,info,action
       <button className={`button ${mode==='login'?'secondary':'primary'} auth-submit`} disabled={busy}>{busy?'Please wait…':mode==='login'?'Sign in':mode==='register'?'Create account':mode==='forgot'?'Send reset link':'Update password'} <ArrowRight size={16}/></button>
     </form>
     {mode==='login'&&<button className="auth-switch" onClick={()=>setMode('forgot')}>Forgot your password?</button>}
-    {mode!=='login'&&<button className="auth-switch" onClick={()=>setMode('login')}>{isGuest&&mode==='register'?'Back to your trip':'Back to sign in'}</button>}
+    {mode!=='login'&&<button className="auth-switch" onClick={isGuest&&mode==='register'?onBack:()=>setMode('login')}>{isGuest&&mode==='register'?'Back to your trip':'Back to sign in'}</button>}
     {mode==='login'&&<button className="auth-switch" onClick={()=>setMode('register')}>New to Sidequest? Create an account</button>}
     {mode==='register'&&<button className="auth-switch" onClick={()=>setMode('login')}>Already have an account? Sign in</button>}
+    {isGuest&&mode==='login'&&<button className="auth-switch" onClick={onBack}>Back to your trip</button>}
   </section></main>;
 }
 function App() {
   const [page, setPage] = useState(() => { const value=window.location.hash.slice(1); return value==='day2'?'plan':['home','trips','plan','vote','expenses'].includes(value)?value:'home'; });
   const [account, setAccount] = useState(null);
+  const [guestAuthOpen, setGuestAuthOpen] = useState(()=>['/login','/register','/forgot'].includes(window.location.pathname));
   const [authMode, setAuthMode] = useState(()=>{
     const params=new URLSearchParams(window.location.search);
     if(params.has('reset'))return 'reset';
@@ -119,6 +121,7 @@ function App() {
     try {
       const {user}=await api('/auth/guest',{method:'POST',body:{}});
       await enterApp(user,new URLSearchParams(window.location.search).get('invite'));
+      setGuestAuthOpen(false);
       setLoadError('');
     } catch(error) { setLoadError(error.message); }
     finally { setAuthBusy(false); }
@@ -139,10 +142,10 @@ function App() {
         const result=await api('/auth/reset-password',{method:'POST',body:{token:authToken,password:form.get('password')}});setAuthInfo(result.message);setAuthMode('login');setAuthToken('');setAuthActionUrl('');window.history.replaceState({},'',window.location.pathname);
       } else if(authMode==='register') {
         const result=await api('/auth/register',{method:'POST',body:{name:form.get('name'),email:form.get('email'),password:form.get('password'),invite:new URLSearchParams(window.location.search).get('invite')}});
-        if(result.user){await enterApp(result.user,new URLSearchParams(window.location.search).get('invite'));setAuthInfo('');setLoadError('')}
+        if(result.user){await enterApp(result.user,new URLSearchParams(window.location.search).get('invite'));setGuestAuthOpen(false);setAuthInfo('');setLoadError('')}
         else {setAuthInfo(result.message);setAuthActionUrl(result.verification_url||'')}
       } else {
-        const {user}=await api('/auth/login',{method:'POST',body:{email:form.get('email'),password:form.get('password')}});await enterApp(user,new URLSearchParams(window.location.search).get('invite'));setLoadError('');
+        const {user}=await api('/auth/login',{method:'POST',body:{email:form.get('email'),password:form.get('password')}});await enterApp(user,new URLSearchParams(window.location.search).get('invite'));setGuestAuthOpen(false);setLoadError('');
       }
     } catch(error){setLoadError(error.message)}finally{setAuthBusy(false)}
   }
@@ -161,7 +164,7 @@ function App() {
   async function signOut(){
     try{await api('/auth/logout',{method:'POST',body:{}})}catch{}
     setAccount(null);setTrips([]);setActiveTrip(null);setActiveTripId(null);setPlaces([]);setExpenses([]);setPeople([]);
-    setFlowModal('');setPage('home');setAuthMode('login');setAuthInfo('');setAuthActionUrl('');setLoadError('');
+    setFlowModal('');setPage('home');setAuthMode('login');setGuestAuthOpen(false);setAuthInfo('');setAuthActionUrl('');setLoadError('');
     window.history.replaceState({},'',window.location.pathname === '/login' || window.location.pathname === '/register' || window.location.pathname === '/forgot'
       ? '/'
       : window.location.pathname+window.location.search);
@@ -280,12 +283,12 @@ function App() {
     } catch(error) { flash(error.message); }
   }
   if(loading)return <main className="auth-shell"><div className="auth-card">Loading your Sidequest…</div></main>;
-  if(!account||(account.is_guest&&authMode==='register'))return <AuthPage mode={authMode} setMode={mode=>{setAuthMode(mode);setLoadError('');setAuthInfo('');setAuthActionUrl('')}} onSubmit={submitAuth} onResend={resendConfirmation} onGuest={startGuest} busy={authBusy} error={loadError} info={authInfo} actionUrl={authActionUrl} isGuest={account?.is_guest} initialName={account?.name}/>;
+  if(!account||(account.is_guest&&guestAuthOpen))return <AuthPage mode={authMode} setMode={mode=>{setAuthMode(mode);setLoadError('');setAuthInfo('');setAuthActionUrl('')}} onBack={()=>{setAuthMode('login');setGuestAuthOpen(false);setLoadError('');setAuthInfo('');setAuthActionUrl('')}} onSubmit={submitAuth} onResend={resendConfirmation} onGuest={startGuest} busy={authBusy} error={loadError} info={authInfo} actionUrl={authActionUrl} isGuest={account?.is_guest} initialName={account?.name}/>;
   return <div className="app-shell">
       <header className="topbar">
       <button className="brand" onClick={()=>go('home')} aria-label="Sidequest home"><span className="brand-mark"><Compass size={20}/></span><span>sidequest</span></button>
       <nav className="desktop-nav" aria-label="Main navigation"><button className={page==='trips'?'active':''} onClick={()=>go('trips')}>My trips</button><button className={page==='plan'?'active':''} onClick={()=>go('plan')}>Plan</button><button className={page==='vote'?'active':''} onClick={()=>go('vote')}>Vote</button><button className={page==='expenses'?'active':''} onClick={()=>go('expenses')}>Expenses</button></nav>
-      <div className="online"><i/>{people.length} {people.length===1?'person':'people'}</div>{account.is_guest?<button className="account-menu" onClick={()=>{setAuthMode('register');setLoadError('');setAuthInfo('');setAuthActionUrl('')}} title="Create an account to keep your trips"><Avatar person={people.find(p=>p.name===account.name)||{name:account.name,initials:account.name.slice(0,1).toUpperCase(),color:'purple'}} size="sm"/><span>Save my trip</span></button>:<button className="account-menu" onClick={()=>{setAccountError('');setFlowModal('accountSettings')}} title="Account settings"><Avatar person={people.find(p=>p.name===account.name)||{name:account.name,initials:account.name.slice(0,1).toUpperCase(),color:'purple'}} size="sm"/><span>Account</span></button>}
+      <div className="online"><i/>{people.length} {people.length===1?'person':'people'}</div>{account.is_guest?<button className="account-menu" onClick={()=>{setGuestAuthOpen(true);setAuthMode('register');setLoadError('');setAuthInfo('');setAuthActionUrl('')}} title="Create an account to keep your trips"><Avatar person={people.find(p=>p.name===account.name)||{name:account.name,initials:account.name.slice(0,1).toUpperCase(),color:'purple'}} size="sm"/><span>Save my trip</span></button>:<button className="account-menu" onClick={()=>{setAccountError('');setFlowModal('accountSettings')}} title="Account settings"><Avatar person={people.find(p=>p.name===account.name)||{name:account.name,initials:account.name.slice(0,1).toUpperCase(),color:'purple'}} size="sm"/><span>Account</span></button>}
     </header>
     <main className="workspace">
       {['plan','vote'].includes(page)&&!activeTrip&&<section className="subpage"><h1>Pick a trip first.</h1><p>Create a trip or join with your friends’ invite code to see its plans.</p><button className="button primary" onClick={()=>go('trips')}>Go to my trips <ArrowRight size={16}/></button></section>}
